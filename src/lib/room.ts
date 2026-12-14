@@ -73,7 +73,9 @@ export async function joinRoom(code: string, name: string): Promise<{ playerId: 
   const room = snap.val() as RoomState;
   if (room.phase !== "lobby") throw new Error("이미 게임이 진행 중입니다");
 
-  const existingPlayers = room.players || {};
+  const existingPlayers = Object.fromEntries(
+    Object.entries(room.players || {}).filter(([, p]) => isRealPlayer(p))
+  ) as Record<string, Player>;
   const playerCount = Object.keys(existingPlayers).length;
   if (playerCount >= 10) throw new Error("방이 가득 찼습니다");
 
@@ -104,6 +106,15 @@ export async function joinRoom(code: string, name: string): Promise<{ playerId: 
 // 말랑월드 자동 입장 (방 키 = h{말랑월드 방 번호}, 플레이어 키 = 말랑월드 uid)
 // ─────────────────────────────────────────────
 
+/**
+ * 이름·색까지 갖춘 진짜 플레이어인지.
+ * 끊김 예약(onDisconnect → players/{id}/connected)이 방이 새로 만들어진 뒤에 실행되면
+ * 이름도 색도 없이 { connected } 만 있는 빈 자리가 생긴다. 그런 자리는 플레이어로 치지 않는다.
+ */
+export function isRealPlayer(p: Partial<Player> | null | undefined): p is Player {
+  return !!p && typeof p.name === "string" && !!p.color && typeof p.color.hex === "string";
+}
+
 function hubPlayerName(name: string): string {
   return (name || "").trim().slice(0, 8) || "플레이어";
 }
@@ -112,8 +123,12 @@ function hubPlayerName(name: string): string {
 function addPlayerInTx(room: RoomState, playerId: string, name: string): void {
   const players: Record<string, Player> = room.players || {};
   room.players = players;
-  if (players[playerId]) return;
-  const list = Object.values(players);
+  const order = Array.isArray(room.playerOrder) ? room.playerOrder : [];
+  if (isRealPlayer(players[playerId])) {
+    if (!order.includes(playerId)) room.playerOrder = [...order, playerId];
+    return;
+  }
+  const list = Object.values(players).filter(isRealPlayer);
   const usedColors = new Set(list.map((p) => p?.color?.hex));
   const color = COLORS.find((c) => !usedColors.has(c.hex)) || COLORS[list.length % COLORS.length];
   players[playerId] = {
@@ -125,7 +140,6 @@ function addPlayerInTx(room: RoomState, playerId: string, name: string): void {
     connected: true,
     readyForNextRound: false,
   };
-  const order = Array.isArray(room.playerOrder) ? room.playerOrder : [];
   room.playerOrder = order.includes(playerId) ? order : [...order, playerId];
 }
 
@@ -155,7 +169,7 @@ export async function ensureHubRoom(
   if (!db) throw new Error("Firebase not configured");
   await runTransaction(roomRef(code), (cur: RoomState | null) => {
     if (cur && cur.hubSid === hubSid) {
-      const alreadyIn = !!cur.players?.[hostId];
+      const alreadyIn = isRealPlayer(cur.players?.[hostId]) && (cur.playerOrder || []).includes(hostId);
       if (alreadyIn && cur.hostId === hostId) return; // 변경 없음 (중단)
       addPlayerInTx(cur, hostId, hostName);
       setHostInTx(cur, hostId);
@@ -200,7 +214,7 @@ export async function reclaimHubHost(code: string, hostId: string, hubSid: strin
   await runTransaction(roomRef(code), (cur: RoomState | null) => {
     if (!cur) return cur;
     if (cur.hubSid !== hubSid) return; // 다른 판
-    if (!cur.players?.[hostId]) return; // 방에 없음
+    if (!isRealPlayer(cur.players?.[hostId])) return; // 방에 없음
     if (cur.hostId === hostId) return; // 이미 방장
     setHostInTx(cur, hostId);
     cur.updatedAt = Date.now();
@@ -223,16 +237,17 @@ export async function joinHubRoom(
   const result = await runTransaction(roomRef(code), (cur: RoomState | null) => {
     if (!cur) return cur; // 서버 값을 받으면 다시 호출됨
     if (cur.hubSid !== hubSid) return; // 예전 판 방 → 기다림
-    if (cur.players?.[playerId]) return; // 이미 있음
+    const order = cur.playerOrder || [];
+    if (isRealPlayer(cur.players?.[playerId]) && order.includes(playerId)) return; // 이미 있음
     if (cur.phase !== "lobby") return; // 이미 시작
-    if (Object.keys(cur.players || {}).length >= 10) return; // 가득 참
+    if (Object.values(cur.players || {}).filter(isRealPlayer).length >= 10) return; // 가득 참
     addPlayerInTx(cur, playerId, name);
     cur.updatedAt = Date.now();
     return cur;
   });
   const room = result.snapshot.val() as RoomState | null;
   if (!room || room.hubSid !== hubSid) return "waiting";
-  if (room.players?.[playerId]) return "joined";
+  if (isRealPlayer(room.players?.[playerId])) return "joined";
   if (room.phase !== "lobby") return "started";
   return "full";
 }
@@ -280,7 +295,9 @@ export function setupPresence(code: string, playerId: string): () => void {
   const unsub = onValue(ref(db, ".info/connected"), (snap) => {
     if (snap.val() !== true) return;
     onDisconnect(connRef).set(false)
-      .then(() => set(connRef, true))
+      // 방에 내가 (이름·색까지) 있을 때만 온라인으로 — 방이 새로 만들어진 뒤 빈 자리를 만들지 않게
+      .then(() => runTransaction(ref(db, `rooms/${code}/players/${playerId}`), (p: Player | null) =>
+        isRealPlayer(p) ? { ...p, connected: true } : undefined))
       .catch(() => {});
   });
   return () => {
@@ -545,9 +562,9 @@ export async function transferHostIfOffline(code: string): Promise<void> {
     const currentHost = room.players?.[room.hostId];
     if (currentHost && currentHost.connected !== false) return; // 방장 살아있음
     // 방장 튕김 - 온라인 플레이어 중 랜덤 선택
-    const onlineIds = Object.entries(room.players || {})
-      .filter(([id, p]) => id !== room.hostId && p.connected !== false)
-      .map(([id]) => id);
+    // 방에 실제로 들어와 있는(순서에 있고 이름·색이 있는) 온라인 플레이어만
+    const onlineIds = (room.playerOrder || [])
+      .filter((id) => id !== room.hostId && isRealPlayer(room.players?.[id]) && room.players[id].connected !== false);
     if (onlineIds.length === 0) return; // 이전할 사람 없음
     const newHostId = onlineIds[Math.floor(Math.random() * onlineIds.length)];
     // 기존 방장 isHost=false

@@ -18,7 +18,7 @@ import {
   setMode as fbSetMode, setTwoFakes as fbSetTwoFakes,
   changeColor, markReadyForNextRound,
   setPlayerName as fbSetPlayerName, updateRoomPhase,
-  ensureHubRoom, joinHubRoom, reclaimHubHost,
+  ensureHubRoom, joinHubRoom, reclaimHubHost, isRealPlayer,
 } from "@/lib/room";
 import type { HubJoinResult } from "@/lib/room";
 import {
@@ -102,7 +102,8 @@ export default function RoomPage() {
 
   // 말랑월드 멤버: 방장이 이번 판 방을 만들면 자동 입장
   const hubRoomReady = !!hub && !!room && room.hubSid === hub.sid;
-  const hubInRoom = !!hub && !!room?.players?.[hub.uid];
+  // 이름·색이 있는 진짜 자리여야 "이미 들어와 있음" (끊김 예약이 남긴 빈 자리는 다시 입장)
+  const hubInRoom = !!hub && isRealPlayer(room?.players?.[hub.uid]) && !!room?.playerOrder?.includes(hub.uid);
   const hubRoomPhase = room?.phase;
   const hubPlayerCount = room?.players ? Object.keys(room.players).length : 0;
   useEffect(() => {
@@ -118,7 +119,7 @@ export default function RoomPage() {
   useEffect(() => {
     if (!hub || !hub.host || !room || room.hubSid !== hub.sid) return;
     const meInRoom = room.players?.[hub.uid];
-    if (!meInRoom || meInRoom.connected === false) return;
+    if (!isRealPlayer(meInRoom) || meInRoom.connected === false) return;
     if (room.hostId === hub.uid) return;
     reclaimHubHost(code, hub.uid, hub.sid).catch(() => {});
   }, [hub, room, code]);
@@ -135,14 +136,14 @@ export default function RoomPage() {
 
   // 접속 상태: 방에 들어가 있는 동안 한 번만 걸어 두면 재연결 때마다 알아서 온라인으로 복귀
   // (room이 바뀔 때마다 다시 걸지 않도록 "방에 있는지" 여부에만 반응)
-  const amInRoom = !!(myPlayerId && room?.players?.[myPlayerId]);
+  const amInRoom = !!(myPlayerId && isRealPlayer(room?.players?.[myPlayerId]));
   useEffect(() => {
     if (!amInRoom || !myPlayerId || !code) return;
     return setupPresence(code, myPlayerId);
   }, [amInRoom, myPlayerId, code]);
 
   useEffect(() => {
-    if (myPlayerId && code && room?.players?.[myPlayerId]) {
+    if (myPlayerId && code && isRealPlayer(room?.players?.[myPlayerId])) {
       // 최근 방 정보 저장
       localStorage.setItem("recentRoom", JSON.stringify({
         code,
@@ -229,7 +230,7 @@ export default function RoomPage() {
 
   if (!room) return null;
 
-  const isInRoom = myPlayerId && room.players?.[myPlayerId];
+  const isInRoom = !!myPlayerId && isRealPlayer(room.players?.[myPlayerId]);
   if (!isInRoom && hub) {
     // 말랑월드 자동 입장 중 (닉네임 입력 없이)
     if (hubJoin === "started") return <HubStatus title="이미 시작된 게임이에요" desc="이번 판이 끝나면 방장이 다음 게임을 고를 거예요" />;
@@ -324,7 +325,7 @@ function GameFlow({ room, myPlayerId, code, onExit }: {
   room: RoomState; myPlayerId: string; code: string; onExit: () => void;
 }) {
   const me = room.players[myPlayerId];
-  const players = (room.playerOrder || []).map((id) => room.players[id]).filter(Boolean);
+  const players = (room.playerOrder || []).map((id) => room.players?.[id]).filter(isRealPlayer);
   const isHost = room.hostId === myPlayerId;
   const round = room.round;
 
